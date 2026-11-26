@@ -64,7 +64,7 @@ import { pbrCheckMethods, pbrMethods, pbrResources } from "./pbr.ts";
 /** VyOS router management model definition. */
 export const model = {
   type: "@shrug/vyos",
-  version: "2026.11.17.1",
+  version: "2026.11.26.1",
   description:
     "Manage a VyOS router over SSH: read config, apply set/delete via vbash, run commands.",
   globalArguments: GlobalArgsSchema,
@@ -73,11 +73,20 @@ export const model = {
   // additive: globalArguments gains one optional field, so existing instances
   // need no data migration. A no-op upgrade entry makes the version bump migrate
   // cleanly instead of warning on a bump without an upgrade path.
+  // 2026.11.26.1 adds an optional `execTimeoutSeconds` globalArg and repairs
+  // the commit-confirm/apply commit path; still purely additive to
+  // globalArguments, so no data migration is needed.
   upgrades: [
     {
       toVersion: "2026.11.17.1",
       description:
         "Additive optional wireguardKeys globalArg + commit-confirm apply option; no globalArguments migration needed.",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.11.26.1",
+      description:
+        "Additive optional execTimeoutSeconds globalArg + commit-path repair (commit-confirm over SSH, mid-commit evidence sentinels, exec-timeout backstop); no globalArguments migration needed.",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],

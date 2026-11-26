@@ -167,7 +167,10 @@ Deno.test("apply records changed+committed and redacts the script by default", a
       save: true,
       dryRun: false,
       storeScript: false,
-      _ssh: stubSsh({ stdout: "SWAMP_APPLY_CHANGED\n" }, calls),
+      _ssh: stubSsh(
+        { stdout: "+set x y\nSWAMP_APPLY_PRECOMMIT\nSWAMP_APPLY_COMMITTED\n" },
+        calls,
+      ),
     },
     context,
   );
@@ -196,7 +199,10 @@ Deno.test("apply persists the script when storeScript=true", async () => {
       save: true,
       dryRun: false,
       storeScript: true,
-      _ssh: stubSsh({ stdout: "SWAMP_APPLY_CHANGED\n" }, calls),
+      _ssh: stubSsh(
+        { stdout: "+set x y\nSWAMP_APPLY_PRECOMMIT\nSWAMP_APPLY_COMMITTED\n" },
+        calls,
+      ),
     },
     context,
   );
@@ -215,7 +221,10 @@ Deno.test("apply sensitive routes to sensitiveApplyResult and stores full script
       dryRun: false,
       storeScript: false,
       sensitive: true,
-      _ssh: stubSsh({ stdout: "SWAMP_APPLY_CHANGED\n" }, calls),
+      _ssh: stubSsh(
+        { stdout: "+set x y\nSWAMP_APPLY_PRECOMMIT\nSWAMP_APPLY_COMMITTED\n" },
+        calls,
+      ),
     },
     context,
   );
@@ -239,7 +248,10 @@ Deno.test("apply defaults to the cleartext applyResult spec", async () => {
       dryRun: false,
       storeScript: false,
       sensitive: false,
-      _ssh: stubSsh({ stdout: "SWAMP_APPLY_CHANGED\n" }, calls),
+      _ssh: stubSsh(
+        { stdout: "+set x y\nSWAMP_APPLY_PRECOMMIT\nSWAMP_APPLY_COMMITTED\n" },
+        calls,
+      ),
     },
     context,
   );
@@ -312,6 +324,42 @@ Deno.test("apply writes the result BEFORE throwing on nonzero exit", async () =>
   assertEquals(writes[0].data.stderr, "commit failed");
 });
 
+Deno.test("apply mid-commit mgmt drop records the diff and PRECOMMIT but committed=false", async () => {
+  // A CAKE commit on the WAN NIC severs the mgmt SSH mid-commit: the router
+  // emitted the diff + PRECOMMIT, then the session dropped (ssh exit 255) before
+  // COMMITTED. The apply must record changed=true / committed=false (and keep the
+  // diff in stdout) and still throw on the nonzero exit.
+  const calls: SshCall[] = [];
+  const { context, writes } = fakeContext();
+  await assertRejects(() =>
+    applyExec(
+      {
+        set: ["qos interface eth0 egress CAKE bandwidth 40mbit"],
+        delete: [],
+        commit: true,
+        save: true,
+        dryRun: false,
+        storeScript: false,
+        _ssh: stubSsh(
+          {
+            stdout: "+set qos interface eth0 egress CAKE\nSWAMP_APPLY_PRECOMMIT\n",
+            code: 255,
+            stderr: "client_loop: send disconnect: Broken pipe",
+          },
+          calls,
+        ),
+      },
+      context,
+    )
+  );
+  // The result was written BEFORE the throw, capturing the partial state.
+  assertEquals(writes.length, 1);
+  assertEquals(writes[0].data.changed, true);
+  assertEquals(writes[0].data.committed, false);
+  assert(String(writes[0].data.stdout).includes("SWAMP_APPLY_PRECOMMIT"));
+  assert(String(writes[0].data.stdout).includes("+set qos interface eth0"));
+});
+
 Deno.test("apply surfaces a swallowed 'Set failed' (exit 0, no session change)", async () => {
   // The active-config ownership footgun: the set fails EACCES on copy-up, vbash
   // stays exit 0, the session never changes, so the script prints NOCHANGE. The
@@ -361,7 +409,7 @@ Deno.test("apply surfaces a partial-failure 'Set failed' even when changed=true"
           dryRun: false,
           storeScript: false,
           _ssh: stubSsh(
-            { stdout: "Set failed\nSWAMP_APPLY_CHANGED\n", code: 0 },
+            { stdout: "Set failed\nSWAMP_APPLY_PRECOMMIT\n", code: 0 },
             calls,
           ),
         },
@@ -647,7 +695,10 @@ Deno.test("apply commit-confirm arms the timer, reports confirmPending, and does
       confirmMinutes: 5,
       dryRun: false,
       storeScript: false,
-      _ssh: stubSsh({ stdout: "SWAMP_APPLY_CHANGED\n" }, calls),
+      _ssh: stubSsh(
+        { stdout: "+set x y\nSWAMP_APPLY_PRECOMMIT\nSWAMP_APPLY_COMMITTED\n" },
+        calls,
+      ),
     },
     context,
   );
@@ -661,6 +712,7 @@ Deno.test("apply commit-confirm arms the timer, reports confirmPending, and does
   assertEquals(writes[0].data.saved, false);
   // the piped script arms commit-confirm, not a bare commit
   assert(String(calls[0].stdin).includes("commit-confirm 5"));
+  assert(String(calls[0].stdin).includes("commit-confirm 5 <<<'y'"));
   assert(!String(calls[0].stdin).includes("\n    commit\n"));
 });
 

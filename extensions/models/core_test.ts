@@ -5,6 +5,7 @@
  */
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert@1";
 import {
+  awaitWithTimeout,
   buildConfigScript,
   detectConfigFailure,
   extractDiff,
@@ -68,7 +69,8 @@ Deno.test("buildConfigScript commits and saves only under sessionChanged", () =>
   assert(script.includes("  commit"));
   assert(script.includes("  save"));
   assert(script.includes("  exit"));
-  assert(script.includes("SWAMP_APPLY_CHANGED"));
+  assert(script.includes("SWAMP_APPLY_PRECOMMIT"));
+  assert(script.includes("SWAMP_APPLY_COMMITTED"));
   assert(script.includes("SWAMP_APPLY_NOCHANGE"));
 });
 
@@ -81,14 +83,36 @@ Deno.test("buildConfigScript commit-confirm arms the timer and does not save", (
     dryRun: false,
     confirmMinutes: 5,
   });
-  // commit-confirm replaces a bare commit...
-  assert(script.includes("commit-confirm 5"));
+  // commit-confirm replaces a bare commit and answers its interactive prompt on
+  // the command's own stdin (here-string), so the prompt never loops on the
+  // script stream...
+  assert(script.includes("commit-confirm 5 <<<'y'"));
   assert(!script.includes("\n    commit\n"));
-  // ...and does NOT save even though save=true (no-save-until-confirm, so an
-  // un-confirmed config never lands in config.boot ahead of the auto-revert)...
+  // ...does NOT save even though save=true (no-save-until-confirm)...
   assert(!script.includes("\n    save"));
-  // ...while keeping the committed session with a plain `exit`, not discarding.
-  assert(script.includes("echo SWAMP_APPLY_CHANGED\n    exit\n"));
+  // ...marks the commit point with PRECOMMIT and proves completion with
+  // COMMITTED, keeping the committed session via a plain `exit`.
+  assert(script.includes("SWAMP_APPLY_PRECOMMIT"));
+  assert(script.includes("echo SWAMP_APPLY_COMMITTED\n    exit\n"));
+});
+
+Deno.test("buildConfigScript commit path echoes the diff and PRECOMMIT before COMMITTED", () => {
+  const script = buildConfigScript({
+    sets: ["qos interface eth0 egress CAKE"],
+    deletes: [],
+    commit: true,
+    save: true,
+    dryRun: false,
+  });
+  const diffIdx = script.indexOf('echo "$__cmp"');
+  const preIdx = script.indexOf("SWAMP_APPLY_PRECOMMIT");
+  const commitIdx = script.indexOf("\n    commit\n");
+  const doneIdx = script.indexOf("SWAMP_APPLY_COMMITTED");
+  assert(diffIdx !== -1 && preIdx !== -1 && commitIdx !== -1 && doneIdx !== -1);
+  // diff + PRECOMMIT are emitted before the commit; COMMITTED only after it.
+  assert(diffIdx < preIdx);
+  assert(preIdx < commitIdx);
+  assert(commitIdx < doneIdx);
 });
 
 Deno.test("buildConfigScript dryRun compares (net) and discards, never commits", () => {
@@ -182,4 +206,36 @@ Deno.test("ownershipDiagnostic names the root cause and the fix", () => {
   assert(msg.includes("3 set"));
   assert(msg.includes("root:vyattacfg"));
   assert(msg.includes("EACCES"));
+});
+
+Deno.test("awaitWithTimeout kills the child and reports timedOut on expiry", async () => {
+  let killed = false;
+  const never = new Promise<Deno.CommandOutput>(() => {});
+  const res = await awaitWithTimeout(
+    never,
+    { kill: () => { killed = true; } },
+    0.01,
+  );
+  assert(res.timedOut);
+  assert(killed);
+  assertEquals(res.output, undefined);
+});
+
+Deno.test("awaitWithTimeout passes the output through when it wins the race", async () => {
+  let killed = false;
+  const fake = {
+    code: 0,
+    success: true,
+    signal: null,
+    stdout: new Uint8Array(),
+    stderr: new Uint8Array(),
+  } as unknown as Deno.CommandOutput;
+  const res = await awaitWithTimeout(
+    Promise.resolve(fake),
+    { kill: () => { killed = true; } },
+    5,
+  );
+  assert(!res.timedOut);
+  assertEquals(res.output, fake);
+  assert(!killed);
 });

@@ -24,6 +24,28 @@ export const SENTINEL_CHANGED = "SWAMP_APPLY_CHANGED";
 /** Emitted by the config script when the session was a no-op (idempotent). */
 export const SENTINEL_NOCHANGE = "SWAMP_APPLY_NOCHANGE";
 
+/**
+ * Emitted just BEFORE commit, once staged changes are confirmed present. A
+ * commit that severs the mgmt link drops the session before COMMITTED is
+ * echoed, so this marker (together with the preceding `compare` diff) is the
+ * evidence that the apply reached the commit point even when nothing after it
+ * survives.
+ */
+export const SENTINEL_PRECOMMIT = "SWAMP_APPLY_PRECOMMIT";
+
+/**
+ * Emitted AFTER commit (and save, for a plain commit) returns on the router.
+ * Its presence is the only positive proof the commit completed without the
+ * session dropping mid-commit.
+ */
+export const SENTINEL_COMMITTED = "SWAMP_APPLY_COMMITTED";
+
+/**
+ * Fallback hard cap when globalArgs omits execTimeoutSeconds (defensive; the
+ * schema default normally supplies 180).
+ */
+export const DEFAULT_EXEC_TIMEOUT_SECONDS = 180;
+
 /** Placeholder stored in place of the vbash script when `storeScript` is off. */
 export const SCRIPT_REDACTED =
   "<redacted: pass storeScript=true to persist the script>";
@@ -33,6 +55,19 @@ export const GlobalArgsSchema = z.object({
   host: z.string().describe("VyOS management IP or hostname"),
   user: z.string().default("vyos").describe("SSH username"),
   port: z.number().int().positive().default(22).describe("SSH port"),
+  execTimeoutSeconds: z
+    .number()
+    .int()
+    .positive()
+    .default(180)
+    .describe(
+      "Hard cap (seconds) on a single SSH command. A commit that severs its " +
+        "own management path (e.g. applying a CAKE qdisc on the WAN NIC) can " +
+        "leave the ssh client blocked on a half-dead session; on expiry the " +
+        "child is killed and the result reports exit 124 with an 'ssh exec " +
+        "timed out' stderr. ServerAlive keepalives usually detect a severed " +
+        "link sooner; this is the backstop against an unbounded hang.",
+    ),
   identityFile: z
     .string()
     .optional()
@@ -98,6 +133,10 @@ export const sshExec: SshRunner = async (cfg, opts) => {
     "BatchMode=yes",
     "-o",
     "ConnectTimeout=15",
+    "-o",
+    "ServerAliveInterval=5",
+    "-o",
+    "ServerAliveCountMax=3",
     "-p",
     String(cfg.port),
   ];
@@ -134,13 +173,59 @@ export const sshExec: SshRunner = async (cfg, opts) => {
     await writer.close();
   }
 
-  const { code, stdout, stderr } = await child.output();
+  const outputP = child.output();
+  const timeoutSeconds = cfg.execTimeoutSeconds ?? DEFAULT_EXEC_TIMEOUT_SECONDS;
+  const race = await awaitWithTimeout(outputP, child, timeoutSeconds);
+  if (race.timedOut) {
+    // Reap the killed child so no subprocess/pipe resource leaks, then report a
+    // distinct exit (124, the conventional `timeout` code) so a caller can tell
+    // a wedged-session timeout from ssh's own 255.
+    await outputP.catch(() => {});
+    return {
+      stdout: "",
+      stderr: `ssh exec timed out after ${timeoutSeconds}s`,
+      code: 124,
+    };
+  }
+  const { code, stdout, stderr } = race.output!;
   return {
     stdout: new TextDecoder().decode(stdout),
     stderr: new TextDecoder().decode(stderr),
     code,
   };
 };
+
+/**
+ * Race a child process's output against a hard timeout. On expiry the child is
+ * killed (SIGKILL) and `timedOut` is returned true, so a wedged ssh (e.g. a
+ * commit that severed its own mgmt link) can never block the method forever.
+ * Kept separate from {@link sshExec} so it is unit-testable without spawning a
+ * real process.
+ */
+export async function awaitWithTimeout(
+  output: Promise<Deno.CommandOutput>,
+  child: { kill: (signo?: Deno.Signal) => void },
+  timeoutSeconds: number,
+): Promise<{ timedOut: boolean; output?: Deno.CommandOutput }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"__timeout__">((resolve) => {
+    timer = setTimeout(() => resolve("__timeout__"), timeoutSeconds * 1000);
+  });
+  try {
+    const r = await Promise.race([output, timeout]);
+    if (r === "__timeout__") {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Child already exited between the race resolving and the kill.
+      }
+      return { timedOut: true };
+    }
+    return { timedOut: false, output: r as Deno.CommandOutput };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 /**
  * Validate caller-supplied `set`/`delete` config paths before they are
@@ -222,23 +307,41 @@ export function buildConfigScript(opts: ConfigScriptOptions): string {
     lines.push('    echo "$__cmp"');
     lines.push(`    echo ${SENTINEL_CHANGED}`);
     lines.push("    exit discard");
-  } else {
+  } else if (opts.commit) {
+    // Echo the diff and a PRECOMMIT marker BEFORE committing, so a commit that
+    // severs its own mgmt link still leaves evidence (the diff + "reached
+    // commit") in the captured stdout even though COMMITTED never arrives.
+    lines.push('    echo "$__cmp"');
+    lines.push(`    echo ${SENTINEL_PRECOMMIT}`);
     const confirmMinutes = opts.confirmMinutes ?? 0;
-    if (opts.commit && confirmMinutes > 0) {
+    if (confirmMinutes > 0) {
       // commit-confirm arms an N-minute auto-revert timer: the change is active
       // now but config.boot is left untouched, so a management-severing change
       // rolls back on its own unless `confirm` cancels the timer. Do NOT save
       // here - an un-confirmed bad config must not survive the auto-revert
       // reboot; the `confirm` method saves once the change is made permanent.
-      lines.push(`    commit-confirm ${confirmMinutes}`);
+      //
+      // commit-confirm is interactive ("Proceed? [Y/n]"); over `vbash -s` there
+      // is no PTY and stdin is the exhausted script stream, so feed the "y" on
+      // THIS command's own stdin via a here-string. Without it the prompt loops
+      // on the script stream (megabytes of spam, exit 255, nothing commits).
+      // Open caveat: if this VyOS build reads /dev/tty instead of stdin the
+      // here-string is a no-op and commit-confirm must be driven via
+      // op-mode/HTTP - verify on the box before trusting this path live.
+      lines.push(`    commit-confirm ${confirmMinutes} <<<'y'`);
     } else {
-      if (opts.commit) lines.push("    commit");
+      lines.push("    commit");
       if (opts.save) lines.push("    save");
     }
+    // Printed only if the commit (and save) returned without the session
+    // dropping: the sole positive proof the commit completed.
+    lines.push(`    echo ${SENTINEL_COMMITTED}`);
+    lines.push("    exit");
+  } else {
+    // Stage-only (commit=false): nothing to commit, so just report the staged
+    // change and discard the session.
     lines.push(`    echo ${SENTINEL_CHANGED}`);
-    // A commit (plain or commit-confirm) keeps the session with `exit`; only a
-    // non-committing apply discards.
-    lines.push(opts.commit ? "    exit" : "    exit discard");
+    lines.push("    exit discard");
   }
   lines.push("  fi");
   lines.push("else");

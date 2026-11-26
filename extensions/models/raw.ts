@@ -14,6 +14,8 @@ import {
   SCRIPT_REDACTED,
   SCRIPT_TEMPLATE,
   SENTINEL_CHANGED,
+  SENTINEL_COMMITTED,
+  SENTINEL_PRECOMMIT,
   sshExec,
   validateApplyPaths,
 } from "./core.ts";
@@ -433,11 +435,18 @@ export const rawMethods = {
         command: ["/bin/vbash", "-s"],
         stdin: script,
       });
-      const changed = result.stdout.includes(SENTINEL_CHANGED);
-      const committed = args.commit && changed && !args.dryRun;
-      // A commit-confirm armed a timer that still awaits `confirm`.
-      const confirmPending = confirmMinutes > 0 && changed && !args.dryRun &&
-        result.code === 0;
+      // changed: staged changes were present - PRECOMMIT on the commit path,
+      // CHANGED on dryRun or a stage-only (commit=false) apply.
+      const changed = result.stdout.includes(SENTINEL_PRECOMMIT) ||
+        result.stdout.includes(SENTINEL_CHANGED);
+      // committed: positive COMMITTED proof the commit actually completed. A
+      // mid-commit mgmt severance leaves PRECOMMIT but no COMMITTED, so this
+      // reads false (an honest "could not confirm") rather than the old inferred
+      // value - and the captured stdout still holds the diff + PRECOMMIT.
+      const committed = result.stdout.includes(SENTINEL_COMMITTED);
+      // A commit-confirm that completed (COMMITTED present) armed a timer still
+      // awaiting `confirm`.
+      const confirmPending = confirmMinutes > 0 && committed;
       // When sensitive, the whole record is vaulted, so redacting the script
       // is pointless - persist it in full (it is protected by the vault).
       const persistFullScript = args.sensitive || args.storeScript;

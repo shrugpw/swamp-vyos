@@ -4,7 +4,13 @@
  * @module
  */
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert@1";
-import { buildConfigScript, extractDiff, validateApplyPaths } from "./core.ts";
+import {
+  buildConfigScript,
+  detectConfigFailure,
+  extractDiff,
+  ownershipDiagnostic,
+  validateApplyPaths,
+} from "./core.ts";
 
 Deno.test("validateApplyPaths accepts bare single-line paths", () => {
   validateApplyPaths(["interface eth0 address 192.0.2.1/24"], ["service dns"]);
@@ -139,4 +145,41 @@ Deno.test("extractDiff strips the sentinel and trailing whitespace", () => {
 
 Deno.test("extractDiff returns empty for a no-op", () => {
   assertEquals(extractDiff("SWAMP_APPLY_NOCHANGE\n"), "");
+});
+
+Deno.test("detectConfigFailure catches the CLI 'Set failed' marker", () => {
+  assertEquals(
+    detectConfigFailure("Set failed\nSWAMP_APPLY_NOCHANGE\n", ""),
+    "Set failed",
+  );
+  assertEquals(
+    detectConfigFailure("", "Delete failed\n"),
+    "Delete failed",
+  );
+  assertEquals(
+    detectConfigFailure("Commit failed [interface eth0]\n", ""),
+    "Commit failed [interface eth0]",
+  );
+});
+
+Deno.test("detectConfigFailure ignores clean output and staged set lines", () => {
+  // A clean no-op or a '+set ...'/'set ...' compare line is NOT a failure: the
+  // marker is anchored to a line-leading capitalized verb.
+  assertEquals(detectConfigFailure("SWAMP_APPLY_NOCHANGE\n", ""), null);
+  assertEquals(
+    detectConfigFailure("+set firewall rule description 'Set failed logins'\n", ""),
+    null,
+  );
+  assertEquals(
+    detectConfigFailure("set interface eth0 description test\n", ""),
+    null,
+  );
+});
+
+Deno.test("ownershipDiagnostic names the root cause and the fix", () => {
+  const msg = ownershipDiagnostic("Set failed", 3, 0);
+  assert(msg.includes("Set failed"));
+  assert(msg.includes("3 set"));
+  assert(msg.includes("root:vyattacfg"));
+  assert(msg.includes("EACCES"));
 });

@@ -7,8 +7,10 @@
 import { z } from "npm:zod@4";
 import {
   buildConfigScript,
+  detectConfigFailure,
   extractDiff,
   OP_WRAPPER,
+  ownershipDiagnostic,
   SCRIPT_REDACTED,
   SCRIPT_TEMPLATE,
   SENTINEL_CHANGED,
@@ -460,6 +462,22 @@ export const rawMethods = {
         exitCode: result.code,
         appliedAt: new Date().toISOString(),
       });
+      // vbash does not exit non-zero when an individual `set`/`delete` fails, so
+      // a failed apply otherwise slips through as changed=false, exit 0 (the
+      // active-config ownership footgun). Scan the output for the CLI's own
+      // failure marker and turn it into a clear, actionable error. This also
+      // catches partial failures (some sets staged, one failed) that the
+      // sentinel-based `changed` flag would miss entirely.
+      const failure = detectConfigFailure(result.stdout, result.stderr);
+      if (failure) {
+        context.logger.error(
+          "apply reported a config-session failure on {host}: {marker}",
+          { host: cfg.host, marker: failure },
+        );
+        throw new Error(
+          ownershipDiagnostic(failure, args.set.length, args.delete.length),
+        );
+      }
       if (result.code !== 0) {
         context.logger.error("apply failed on {host} (exit {code})", {
           host: cfg.host,
@@ -546,6 +564,19 @@ export const rawMethods = {
         exitCode: result.code,
         comparedAt: new Date().toISOString(),
       });
+      // Staging a `set` already copies-up the node, so an active-config
+      // ownership drift surfaces here too (as a swallowed "Set failed" with
+      // changed=false, exit 0). Surface it rather than reporting a clean no-op.
+      const failure = detectConfigFailure(result.stdout, result.stderr);
+      if (failure) {
+        context.logger.error(
+          "diff reported a config-session failure on {host}: {marker}",
+          { host: cfg.host, marker: failure },
+        );
+        throw new Error(
+          ownershipDiagnostic(failure, args.set.length, args.delete.length),
+        );
+      }
       if (result.code !== 0) {
         context.logger.error("diff failed on {host} (exit {code})", {
           host: cfg.host,

@@ -312,6 +312,86 @@ Deno.test("apply writes the result BEFORE throwing on nonzero exit", async () =>
   assertEquals(writes[0].data.stderr, "commit failed");
 });
 
+Deno.test("apply surfaces a swallowed 'Set failed' (exit 0, no session change)", async () => {
+  // The active-config ownership footgun: the set fails EACCES on copy-up, vbash
+  // stays exit 0, the session never changes, so the script prints NOCHANGE. The
+  // CLI's "Set failed" line is the only signal and must become a clear error.
+  const calls: SshCall[] = [];
+  const { context, writes } = fakeContext();
+  const err = await assertRejects(
+    () =>
+      applyExec(
+        {
+          set: ["interface eth0 description test"],
+          delete: [],
+          commit: true,
+          save: true,
+          dryRun: false,
+          storeScript: false,
+          _ssh: stubSsh(
+            { stdout: "Set failed\nSWAMP_APPLY_NOCHANGE\n", code: 0 },
+            calls,
+          ),
+        },
+        context,
+      ),
+    Error,
+    "active-config ownership",
+  );
+  assert(String(err.message).includes("root:vyattacfg"));
+  // The terminal record is still written for diagnosis before the throw.
+  assertEquals(writes.length, 1);
+  assertEquals(writes[0].data.changed, false);
+});
+
+Deno.test("apply surfaces a partial-failure 'Set failed' even when changed=true", async () => {
+  // One set staged (sessionChanged true -> SWAMP_APPLY_CHANGED) while another
+  // failed. The sentinel-based changed flag would report success; the marker
+  // scan catches the partial failure.
+  const calls: SshCall[] = [];
+  const { context } = fakeContext();
+  await assertRejects(
+    () =>
+      applyExec(
+        {
+          set: ["interface eth0 description a", "interface eth9 description b"],
+          delete: [],
+          commit: true,
+          save: true,
+          dryRun: false,
+          storeScript: false,
+          _ssh: stubSsh(
+            { stdout: "Set failed\nSWAMP_APPLY_CHANGED\n", code: 0 },
+            calls,
+          ),
+        },
+        context,
+      ),
+    Error,
+    "did not apply",
+  );
+});
+
+Deno.test("apply does not false-positive on an idempotent no-op with sets", async () => {
+  // Non-empty sets that are already applied legitimately produce NOCHANGE with
+  // no failure marker - this must stay a clean changed=false, not an error.
+  const calls: SshCall[] = [];
+  const { context, writes } = fakeContext();
+  await applyExec(
+    {
+      set: ["interface eth0 description test"],
+      delete: [],
+      commit: true,
+      save: true,
+      dryRun: false,
+      storeScript: false,
+      _ssh: stubSsh({ stdout: "SWAMP_APPLY_NOCHANGE\n", code: 0 }, calls),
+    },
+    context,
+  );
+  assertEquals(writes[0].data.changed, false);
+});
+
 Deno.test("apply rejects a malformed path before touching SSH", async () => {
   const calls: SshCall[] = [];
   const { context, writes } = fakeContext();
@@ -391,6 +471,54 @@ Deno.test("diff no-op reports changed=false and empty diff", async () => {
   );
   assertEquals(writes[0].data.changed, false);
   assertEquals(writes[0].data.diff, "");
+});
+
+Deno.test("diff surfaces a swallowed 'Set failed' during staging", async () => {
+  const calls: SshCall[] = [];
+  const { context, writes } = fakeContext();
+  await assertRejects(
+    () =>
+      diffExec(
+        {
+          set: ["interface eth0 description test"],
+          delete: [],
+          sensitive: false,
+          _ssh: stubSsh(
+            { stdout: "Set failed\nSWAMP_APPLY_NOCHANGE\n", code: 0 },
+            calls,
+          ),
+        },
+        context,
+      ),
+    Error,
+    "active-config ownership",
+  );
+  // The diff record is still written for diagnosis before the throw.
+  assertEquals(writes.length, 1);
+});
+
+Deno.test("diff does not false-positive on a compare line echoing the word set", async () => {
+  // A staged '+set ...' / 'set ...' compare line must not be mistaken for the
+  // CLI's 'Set failed' error marker (anchored, capitalized verb at line start).
+  const calls: SshCall[] = [];
+  const { context, writes } = fakeContext();
+  await diffExec(
+    {
+      set: ["firewall name FOO rule 10 description 'Set failed logins'"],
+      delete: [],
+      sensitive: false,
+      _ssh: stubSsh(
+        {
+          stdout:
+            "+set firewall name FOO rule 10 description 'Set failed logins'\nSWAMP_APPLY_CHANGED\n",
+          code: 0,
+        },
+        calls,
+      ),
+    },
+    context,
+  );
+  assertEquals(writes[0].data.changed, true);
 });
 
 Deno.test("diff sensitive routes to the sensitiveDiff spec", async () => {

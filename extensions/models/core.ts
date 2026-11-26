@@ -249,6 +249,66 @@ export function buildConfigScript(opts: ConfigScriptOptions): string {
 }
 
 /**
+ * VyOS config-session failure markers.
+ *
+ * When a `set`/`delete`/`commit` cannot be applied, the VyOS CLI prints a
+ * generic "Set failed" / "Delete failed" / "Commit failed" line - but `vbash`
+ * does NOT exit non-zero on these, so the enclosing script still runs to
+ * completion and (because the failed `set` never staged anything)
+ * `cli-shell-api sessionChanged` reports false. The config script then emits
+ * {@link SENTINEL_NOCHANGE} and the method returns `changed=false` with exit
+ * code 0: the failure is swallowed entirely.
+ *
+ * The real-world trigger for this is an active-config ownership drift: the
+ * config session is a unionfs-fuse mount with `default_permissions`, so if
+ * `/opt/vyatta/config/active` is owned `root:root` instead of
+ * `root:vyattacfg`, the non-root config user (in group `vyattacfg`, not root)
+ * gets other=read-only and cannot copy-up any node -> `cstore` set returns
+ * EACCES -> "Set failed". It burned a lot of debugging time precisely because
+ * nothing surfaced it.
+ *
+ * The pattern is anchored to the start of a line with the capitalized verb so
+ * it matches the CLI's own error lines but NOT staged `set ...`/`+set ...`
+ * `compare` lines, nor a config description that merely contains the words.
+ */
+export const SET_FAILURE_MARKER = /^[ \t]*(Set|Delete|Commit) failed\b.*$/m;
+
+/**
+ * Scan combined command output for a VyOS config-session failure marker (see
+ * {@link SET_FAILURE_MARKER}). Returns the matched line (trimmed) when a
+ * failure was reported, or `null` when the output is clean. Checks `stdout`
+ * first (where the CLI prints these), then `stderr`.
+ */
+export function detectConfigFailure(
+  stdout: string,
+  stderr: string,
+): string | null {
+  const m = SET_FAILURE_MARKER.exec(stdout) ?? SET_FAILURE_MARKER.exec(stderr);
+  return m ? m[0].trim() : null;
+}
+
+/**
+ * Build the actionable diagnostic thrown when {@link detectConfigFailure}
+ * fires. Names the most common root cause (active-config ownership drift) and
+ * the exact fix to verify, so the failure stops being a silent `changed=false`.
+ */
+export function ownershipDiagnostic(
+  marker: string,
+  nSets: number,
+  nDeletes: number,
+): string {
+  return (
+    `VyOS reported '${marker}' after ${nSets} set / ${nDeletes} delete ` +
+    `command(s); the staged change did not apply. This is most often an ` +
+    `active-config ownership problem: verify /opt/vyatta/config/active is ` +
+    `owned root:vyattacfg (group-writable, setgid dirs). root:root makes the ` +
+    `non-root config user unable to copy-up nodes, so cstore set returns ` +
+    `EACCES, the CLI prints 'Set failed', and the change is silently dropped ` +
+    `(reported as changed=false with exit 0).`
+  );
+}
+
+/**
  * Extract the `compare` diff from a dryRun script's stdout by dropping the
  * sentinel marker lines. Returns "" when the session was a no-op.
  */

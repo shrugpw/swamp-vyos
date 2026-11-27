@@ -60,11 +60,16 @@ import {
   containerResources,
 } from "./container.ts";
 import { pbrCheckMethods, pbrMethods, pbrResources } from "./pbr.ts";
+import {
+  forwardFilterCheckMethods,
+  forwardFilterMethods,
+  forwardFilterResources,
+} from "./forward_filter.ts";
 
 /** VyOS router management model definition. */
 export const model = {
   type: "@shrug/vyos",
-  version: "2026.11.26.1",
+  version: "2026.11.27.1",
   description:
     "Manage a VyOS router over SSH: read config, apply set/delete via vbash, run commands.",
   globalArguments: GlobalArgsSchema,
@@ -89,6 +94,12 @@ export const model = {
         "Additive optional execTimeoutSeconds globalArg + commit-path repair (commit-confirm over SSH, mid-commit evidence sentinels, exec-timeout backstop); no globalArguments migration needed.",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
+    {
+      toVersion: "2026.11.27.1",
+      description:
+        "Additive forward-filter base-chain family (ensureForwardFilter/syncForwardFilter) + two new resource specs; globalArguments unchanged, so no data migration is needed.",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
   ],
   resources: {
     ...rawResources,
@@ -102,6 +113,7 @@ export const model = {
     ...dhcpResources,
     ...containerResources,
     ...pbrResources,
+    ...forwardFilterResources,
   },
   checks: {
     "reachable": {
@@ -120,6 +132,7 @@ export const model = {
         ...dhcpCheckMethods,
         ...containerCheckMethods,
         ...pbrCheckMethods,
+        ...forwardFilterCheckMethods,
       ],
       execute: async (context: CheckContext): Promise<
         { pass: boolean; errors?: string[] }
@@ -159,5 +172,6 @@ export const model = {
     ...dhcpMethods,
     ...containerMethods,
     ...pbrMethods,
+    ...forwardFilterMethods,
   },
 };

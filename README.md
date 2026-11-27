@@ -132,19 +132,21 @@ reconcile only the address list). Full interface removal is intentionally left
 to raw `apply --delete` rather than a typed method.
 
 **Firewall** (`syncFirewall` / `ensureFirewall` / `removeFirewall`) manages one
-named ruleset of the hook-based (VyOS 1.4+) firewall - `firewall <family> name
-<name>`, where `family` is `ipv4` or `ipv6`. A ruleset is managed as **one
-declarative unit**: `ensureFirewall` wipes the named-ruleset subtree and sets the
-desired `default-action`, `description`, and numbered `rules` in one session, so
-the ruleset ends up **exactly** as specified (rules you omit are removed) and
-re-running the same input is a true no-op. Each rule models the common
-match/target leaves - `action`, `protocol`, `state[]`, `source`/`destination`
-(`address`, `port`, and `group` address-/network-/port-group), `inboundInterface`
-/ `outboundInterface`, `jumpTarget`, `log`, `disable` - plus a `raw[]` escape
-hatch for any leaf not modeled (appended verbatim under the rule). The
-`firewallRuleset` resource is cleartext (a ruleset carries no secrets). Because
-the whole ruleset is authoritative, always pass the **complete** set of rules (or
-`syncFirewall` first and amend that state) - an omitted rule is a deletion.
+named ruleset of the hook-based (VyOS 1.4+) firewall -
+`firewall <family> name
+<name>`, where `family` is `ipv4` or `ipv6`. A ruleset
+is managed as **one declarative unit**: `ensureFirewall` wipes the named-ruleset
+subtree and sets the desired `default-action`, `description`, and numbered
+`rules` in one session, so the ruleset ends up **exactly** as specified (rules
+you omit are removed) and re-running the same input is a true no-op. Each rule
+models the common match/target leaves - `action`, `protocol`, `state[]`,
+`source`/`destination` (`address`, `port`, and `group`
+address-/network-/port-group), `inboundInterface` / `outboundInterface`,
+`jumpTarget`, `log`, `disable` - plus a `raw[]` escape hatch for any leaf not
+modeled (appended verbatim under the rule). The `firewallRuleset` resource is
+cleartext (a ruleset carries no secrets). Because the whole ruleset is
+authoritative, always pass the **complete** set of rules (or `syncFirewall`
+first and amend that state) - an omitted rule is a deletion.
 
 ```sh
 # Preview a whole-ruleset reconcile (add/replace rules; omitted rules removed):
@@ -159,6 +161,55 @@ swamp model method run my-router ensureFirewall \
   ]' --input dryRun=true
 
 swamp model method run my-router syncFirewall --input family=ipv4 --input name=GUEST-FWD
+```
+
+**Forward-filter base chain** (`syncForwardFilter` / `ensureForwardFilter`)
+manages the BASE hook chain `firewall <family> <hook> filter` (hook defaults to
+`forward`) - the `inbound-interface` dispatch that decides which **named**
+ruleset handles forwarded traffic (e.g.
+`firewall ipv4 forward filter rule 400
+action jump DMZ-A-FWD`). A named ruleset
+created with `ensureFirewall` is inert until a jump in this base chain binds it.
+Unlike a named ruleset, the base chain is **co-tenant**: several owners add jump
+rules to the same chain, so a whole-subtree replace is unsafe.
+`ensureForwardFilter` is therefore a **sole-owner-of-a-slice** reconciler:
+
+- Each owned jump carries an ownership marker in its VyOS rule `description`,
+  the structured triple `shrug:fwd:<owner>:<slug>`. `owner` and `slug` are
+  strict identifiers (`[A-Za-z0-9_-]+`); the marker is parsed with
+  **delimiter-exact owner equality**, so owner `dmz6` is never mistaken for
+  `dmz`.
+- The method converges **only** rules whose parsed owner equals `owner`, and
+  **preserves every other rule** (co-tenant markers and unmarked/hand-authored
+  rules) verbatim. It never deletes the chain or the whole forward-filter
+  subtree; `prune` (default true) removes only this owner's own jumps whose slug
+  is no longer desired.
+- Each kept owned rule is cleared-then-set (its number is deleted then re-set in
+  the same session), so a reconcile is **exact** per owned rule - a stale leaf
+  such as `disable` can never silently linger and leave a jump inert. A slug
+  whose number changes is relocated (old number deleted, no duplicate).
+- A desired rule number occupied by a **non-owned** rule is a fail-closed
+  refusal (it never overwrites or moves a co-tenant). A duplicate desired `num`
+  or `slug` is rejected. A lower-numbered non-owned rule that could shadow an
+  owned jump under first-match (a catch-all, wildcard, interface-group, or
+  overlapping VLAN selector) is surfaced as a `shadowWarning` so an inert bind
+  shows up at preview rather than as a false "converged".
+- The base-chain `default-action` is a shared singleton and is left untouched
+  unless you pass `ownDefaultAction=true`. **`dryRun` defaults to `true`** here
+  (the base chain governs all forwarded traffic across tenants); pass
+  `dryRun=false` to apply, optionally with `confirmMinutes` for a commit-confirm
+  auto-revert envelope on a management-severing change.
+
+```sh
+# Preview this owner's slice of the forward-filter base chain (dryRun default):
+swamp model method run my-router ensureForwardFilter \
+  --input family=ipv4 --input owner=tenant-a \
+  --input jumps='[
+    {"slug":"vlan-a","num":400,"inboundInterface":"eth1.40","jumpTarget":"DMZ-A-FWD"}
+  ]'
+
+# Read just this owner's view (owned jumps + preserved co-tenant count + shadows):
+swamp model method run my-router syncForwardFilter --input family=ipv4 --input owner=tenant-a
 ```
 
 ```sh
@@ -178,10 +229,10 @@ as one unit, exactly like a firewall ruleset: `ensureNat` wipes the direction's
 as specified (omitted rules removed) and a repeat is a true no-op. Each rule
 models `protocol`, `source`/`destination` (`address`, `port`, and `group`
 address-/network-/port-group), `inboundInterface` / `outboundInterface`,
-`translation` (`address` - an IP/range or the literal `masquerade` - and `port`),
-`exclude`, `disable`, `log`, plus a `raw[]` escape hatch. Cleartext `natRuleset`
-resource. As with firewall, pass the **complete** rule list (or `syncNat` first
-and amend) - an omitted rule is a deletion.
+`translation` (`address` - an IP/range or the literal `masquerade` - and
+`port`), `exclude`, `disable`, `log`, plus a `raw[]` escape hatch. Cleartext
+`natRuleset` resource. As with firewall, pass the **complete** rule list (or
+`syncNat` first and amend) - an omitted rule is a deletion.
 
 ```sh
 # Preview a source-NAT (masquerade) reconcile:
@@ -194,15 +245,16 @@ swamp model method run my-router ensureNat --input direction=source \
 swamp model method run my-router syncNat --input direction=source
 ```
 
-**Static routes** (`syncStaticRoute` / `ensureStaticRoute` / `removeStaticRoute`)
-manages one destination **prefix** - `protocols static route <prefix>` (IPv4) or
-`route6 <prefix>` (IPv6), auto-selected from the prefix - declaratively, like
-router-advert manages one interface. `ensureStaticRoute` wipes the prefix's
-subtree and sets the desired `nextHops` (each with optional `distance` /
-`disable` / `interface`), `interfaceRoutes`, `blackhole`, `dhcpInterface`, and
-`description`, so the route ends up exactly as specified; a repeat is a no-op.
-Cleartext `staticRoute` resource (its instance name slugifies `/` to `_`, e.g.
-`192.0.2.0_24`, while the `prefix` field stays verbatim).
+**Static routes** (`syncStaticRoute` / `ensureStaticRoute` /
+`removeStaticRoute`) manages one destination **prefix** -
+`protocols static route <prefix>` (IPv4) or `route6 <prefix>` (IPv6),
+auto-selected from the prefix - declaratively, like router-advert manages one
+interface. `ensureStaticRoute` wipes the prefix's subtree and sets the desired
+`nextHops` (each with optional `distance` / `disable` / `interface`),
+`interfaceRoutes`, `blackhole`, `dhcpInterface`, and `description`, so the route
+ends up exactly as specified; a repeat is a no-op. Cleartext `staticRoute`
+resource (its instance name slugifies `/` to `_`, e.g. `192.0.2.0_24`, while the
+`prefix` field stays verbatim).
 
 ```sh
 # Preview a static route with two weighted next-hops:
@@ -216,15 +268,16 @@ swamp model method run my-router syncStaticRoute --input prefix=203.0.113.0/24
 ```
 
 **DNS forwarding** (`syncDnsForwarding` / `ensureDnsForwarding` /
-`removeDnsForwarding`) manages the `service dns forwarding` **singleton** (instance
-name `current`) declaratively, like router-advert manages one interface:
-`ensureDnsForwarding` wipes the `service dns forwarding` subtree and re-sets the
-desired `listenAddress[]`, `allowFrom[]`, `nameServer[]`, `system`, `cacheSize`,
-`dhcp[]` (interfaces to pull upstreams from), `dns64Prefix`, and per-`domains`
-overrides (`nameServers[]`, `recursionDesired`, `addNta`), plus a `raw[]` hatch, so
-the service ends up **exactly** as specified and a repeat is a true no-op. VyOS
-renders some multi-value leaves as JSON arrays and others as objects keyed by value;
-the parser normalizes both. Cleartext `dnsForwarding` resource.
+`removeDnsForwarding`) manages the `service dns forwarding` **singleton**
+(instance name `current`) declaratively, like router-advert manages one
+interface: `ensureDnsForwarding` wipes the `service dns forwarding` subtree and
+re-sets the desired `listenAddress[]`, `allowFrom[]`, `nameServer[]`, `system`,
+`cacheSize`, `dhcp[]` (interfaces to pull upstreams from), `dns64Prefix`, and
+per-`domains` overrides (`nameServers[]`, `recursionDesired`, `addNta`), plus a
+`raw[]` hatch, so the service ends up **exactly** as specified and a repeat is a
+true no-op. VyOS renders some multi-value leaves as JSON arrays and others as
+objects keyed by value; the parser normalizes both. Cleartext `dnsForwarding`
+resource.
 
 ```sh
 # Preview the DNS-forwarding reconcile (omitted leaves are removed):
@@ -242,14 +295,15 @@ swamp model method run my-router syncDnsForwarding
 `removeDhcpSharedNetwork` / `ensureStaticMappings`) manages one IPv4
 `service dhcp-server shared-network-name <SNN>` (instance = the shared-network
 name). `ensureDhcpSharedNetwork` is **whole-SNN declarative** - it wipes the SNN
-subtree and re-sets the desired shared-network `options` and `subnets[]` (each with
-its **mandatory** `subnetId`, `lease`, `options`, numbered `ranges[]`, and
-`staticMappings[]`), so an omitted subnet or mapping is a deletion and a repeat is a
-no-op. For the daily driver of adding/removing host reservations without disturbing
-hand-edited ranges/options, **`ensureStaticMappings`** is a **scoped** fan-out: it
-reconciles only the `static-mapping` children under one subnet (adds desired,
-removes stale), never touching ranges/options/`subnet-id`. Cleartext
-`dhcpSharedNetwork` resource. (IPv4 only; `dhcpv6-server` is a separate tree.)
+subtree and re-sets the desired shared-network `options` and `subnets[]` (each
+with its **mandatory** `subnetId`, `lease`, `options`, numbered `ranges[]`, and
+`staticMappings[]`), so an omitted subnet or mapping is a deletion and a repeat
+is a no-op. For the daily driver of adding/removing host reservations without
+disturbing hand-edited ranges/options, **`ensureStaticMappings`** is a
+**scoped** fan-out: it reconciles only the `static-mapping` children under one
+subnet (adds desired, removes stale), never touching ranges/options/`subnet-id`.
+Cleartext `dhcpSharedNetwork` resource. (IPv4 only; `dhcpv6-server` is a
+separate tree.)
 
 ```sh
 # Whole shared-network reconcile (subnet-id is required per subnet):
@@ -269,17 +323,17 @@ swamp model method run my-router ensureStaticMappings \
   --input dryRun=true
 ```
 
-**Container** (`syncContainer` / `ensureContainer` / `removeContainer`) manages one
-`container name <name>` declaratively - `image`, `command`, `restart`, `hostName`,
-`uid`/`gid`, the valueless flags (`disable`, `allowHostNetworks`, `allowHostPid`),
-`capabilities[]`, `devices[]`, `environment[]`, `volumes[]` (`source`/`destination`
-/`mode`), `networks[]`, `ports[]`, plus a `raw[]` hatch. Because a container's
-`environment` commonly carries live secrets, the whole `container` resource is
-**vaulted** (`sensitiveOutput`, `vyos` vault), exactly like WireGuard, and
-`ensure`/`remove` write the vaulted `sensitiveApplyResult`; a `vyos` vault must be
-configured. **Note:** committing container config regenerates the systemd unit and
-may pull the image / restart the container - slow and disruptive, so run
-image-changing `ensure`s deliberately.
+**Container** (`syncContainer` / `ensureContainer` / `removeContainer`) manages
+one `container name <name>` declaratively - `image`, `command`, `restart`,
+`hostName`, `uid`/`gid`, the valueless flags (`disable`, `allowHostNetworks`,
+`allowHostPid`), `capabilities[]`, `devices[]`, `environment[]`, `volumes[]`
+(`source`/`destination` /`mode`), `networks[]`, `ports[]`, plus a `raw[]` hatch.
+Because a container's `environment` commonly carries live secrets, the whole
+`container` resource is **vaulted** (`sensitiveOutput`, `vyos` vault), exactly
+like WireGuard, and `ensure`/`remove` write the vaulted `sensitiveApplyResult`;
+a `vyos` vault must be configured. **Note:** committing container config
+regenerates the systemd unit and may pull the image / restart the container -
+slow and disruptive, so run image-changing `ensure`s deliberately.
 
 ```sh
 # Preview a container reconcile (dryRun stages + compares, never restarts):
@@ -295,18 +349,20 @@ swamp model method run my-router syncContainer --input name=metrics-agent
 ```
 
 **Policy route (PBR)** (`syncPolicyRoute` / `ensurePolicyRoute` /
-`removePolicyRoute`) manages one `policy route <name>` (IPv4) or `policy route6
-<name>` (IPv6, auto-selected from the `family` arg) as **one declarative unit**,
-like a firewall ruleset - it shares the firewall rule's `source`/`destination`
-match schema (`address`, `port`, `group` address-/network-/port-group).
-`ensurePolicyRoute` wipes the ruleset subtree and sets the desired `interface`,
-`description`, `enableDefaultLog`, and numbered `rules[]` (`action`, `protocol`,
-`source`/`destination`, `set` `table`/`mark`/`dscp`, `disable`, `log`, `raw[]`), so
-an omitted rule is a deletion and a repeat is a no-op. Instance name is
-`<family>-<name>` (e.g. `ipv4-mgmt`). **Note:** a policy-route ruleset only takes
-effect once **bound** to an interface via `set interfaces <if> policy route <name>`,
-which lives outside this subtree (on the interface) - the in-ruleset `interface`
-leaf is modeled but is not that activation binding.
+`removePolicyRoute`) manages one `policy route <name>` (IPv4) or
+`policy route6
+<name>` (IPv6, auto-selected from the `family` arg) as **one
+declarative unit**, like a firewall ruleset - it shares the firewall rule's
+`source`/`destination` match schema (`address`, `port`, `group`
+address-/network-/port-group). `ensurePolicyRoute` wipes the ruleset subtree and
+sets the desired `interface`, `description`, `enableDefaultLog`, and numbered
+`rules[]` (`action`, `protocol`, `source`/`destination`, `set`
+`table`/`mark`/`dscp`, `disable`, `log`, `raw[]`), so an omitted rule is a
+deletion and a repeat is a no-op. Instance name is `<family>-<name>` (e.g.
+`ipv4-mgmt`). **Note:** a policy-route ruleset only takes effect once **bound**
+to an interface via `set interfaces <if> policy route <name>`, which lives
+outside this subtree (on the interface) - the in-ruleset `interface` leaf is
+modeled but is not that activation binding.
 
 ```sh
 # Preview a PBR ruleset reconcile (omitted rules removed):

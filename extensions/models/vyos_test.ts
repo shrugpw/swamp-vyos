@@ -13,7 +13,7 @@ import { model } from "./vyos.ts";
 
 Deno.test("model identity and global arguments are wired", () => {
   assertEquals(model.type, "@shrug/vyos");
-  assertEquals(model.version, "2026.11.26.1");
+  assertEquals(model.version, "2026.11.27.1");
   assert(model.globalArguments, "globalArguments schema present");
 });
 
@@ -66,10 +66,13 @@ Deno.test("every family's methods are spread into the model", () => {
     "syncPolicyRoute",
     "ensurePolicyRoute",
     "removePolicyRoute",
+    // forward-filter base chain
+    "syncForwardFilter",
+    "ensureForwardFilter",
   ];
   const actual = Object.keys(model.methods).sort();
   assertEquals(actual, [...expected].sort());
-  assertEquals(actual.length, 36);
+  assertEquals(actual.length, 38);
 });
 
 Deno.test("every family's resource specs are spread into the model", () => {
@@ -93,6 +96,8 @@ Deno.test("every family's resource specs are spread into the model", () => {
     "dhcpSharedNetwork",
     "container",
     "policyRoute",
+    "forwardFilter",
+    "forwardFilterResult",
   ];
   assertEquals(Object.keys(model.resources).sort(), [...expected].sort());
 });
@@ -125,6 +130,7 @@ Deno.test("reachable appliesTo is composed from every family's CheckMethods", ()
     "removeContainer",
     "ensurePolicyRoute",
     "removePolicyRoute",
+    "ensureForwardFilter",
   ];
   assertEquals(check.appliesTo, expected);
   // Every gated method must exist in the model; no sync* method is gated.
